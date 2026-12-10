@@ -1,0 +1,205 @@
+package com.ruet.covergen;
+
+import com.ruet.covergen.generator.DocxCoverPageGenerator;
+import com.ruet.covergen.generator.PdfCoverPageGenerator;
+import com.ruet.covergen.model.Course;
+import com.ruet.covergen.model.CoverPageData;
+import com.ruet.covergen.model.StudentInfo;
+import com.ruet.covergen.model.Teacher;
+import com.ruet.covergen.repository.CourseRepository;
+import com.ruet.covergen.repository.TeacherRepository;
+
+import javax.xml.parsers.DocumentBuilderFactory;
+import java.io.ByteArrayInputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Optional;
+import java.util.zip.InflaterInputStream;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
+
+/**
+ * Self-contained verification test suite for courses, teachers, session, and OOXML .docx generation.
+ */
+public final class CoverGenTest {
+    private CoverGenTest() {
+    }
+
+    public static void main(String[] args) throws Exception {
+        Path baseDir = Paths.get("").toAbsolutePath();
+
+        // 1. Test CourseRepository
+        CourseRepository courseRepo = new CourseRepository(baseDir);
+        assertTrue(courseRepo.findAll().size() >= 85, "Expected >= 85 RUET CSE courses, got " + courseRepo.findAll().size());
+
+        Optional<Course> cse2206 = courseRepo.findByCode("cse2206");
+        assertTrue(cse2206.isPresent(), "CSE 2206 lookup failed");
+        assertEquals("Microprocessors, Microcontrollers and Assembly Language Sessional", cse2206.get().getTitle());
+
+        Optional<Course> thesis2 = courseRepo.findByCode("CSE 4000 (II)");
+        assertTrue(thesis2.isPresent(), "CSE 4000 (II) lookup failed");
+        assertEquals("CSE 4000", thesis2.get().getPrintedCode());
+
+        Optional<Course> ml = courseRepo.findByCode("CSE 4203");
+        assertTrue(ml.isPresent() && ml.get().getTitle().equals("Machine Learning"), "CSE 4203 lookup failed");
+
+        // 2. Test TeacherRepository (full RUET directory & alphabetical sorting)
+        TeacherRepository teacherRepo = new TeacherRepository(baseDir);
+        assertTrue(teacherRepo.findAll().size() >= 450, "Expected >= 450 RUET teachers, got " + teacherRepo.findAll().size());
+        assertTrue(teacherRepo.findAllDepartments().size() >= 18, "Expected >= 18 RUET departments/institutes");
+        assertTrue(teacherRepo.findByDepartment("Computer Science & Engineering").size() >= 40, "CSE teacher count low");
+
+        java.util.List<Teacher> allTeachers = teacherRepo.findAll();
+        for (int i = 1; i < allTeachers.size(); i++) {
+            String prev = allTeachers.get(i - 1).getName();
+            String curr = allTeachers.get(i).getName();
+            assertTrue(String.CASE_INSENSITIVE_ORDER.compare(prev, curr) <= 0,
+                    "Teachers not sorted alphabetically: '" + prev + "' before '" + curr + "'");
+        }
+
+        Teacher sadia = teacherRepo.findByDepartment("Computer Science & Engineering").stream()
+                .filter(t -> t.getName().equals("Sadia Zaman Mishu"))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("Sadia Zaman Mishu not found"));
+        assertEquals("Assistant Professor", sadia.getDesignation());
+
+        // 3. Test DocxCoverPageGenerator with Session & scaled fonts
+        CoverPageData sample = CoverPageData.builder()
+                .universityHeader("RAJSHAHI UNIVERSITY OF ENGINEERING & TECHNOLOGY")
+                .departmentHeader("DEPARTMENT OF COMPUTER SCIENCE & ENGINEERING")
+                .documentType("LAB REPORT")
+                .courseNo(cse2206.get().getPrintedCode())
+                .courseTitle(cse2206.get().getTitle())
+                .itemLabel("Experiment no")
+                .itemNumber("02")
+                .studentInfo(new StudentInfo("Md. Mahabubur Rahman Raihan", "2403027", "A", "2024-25", "COMPUTER SCIENCE & ENGINEERING"))
+                .teacher(sadia)
+                .dateOfExperiment("02/12/2026")
+                .dateOfSubmission("09/12/2026")
+                .build();
+
+        Path outFile = baseDir.resolve("build_test_cover.docx");
+        Files.deleteIfExists(outFile);
+
+        DocxCoverPageGenerator generator = new DocxCoverPageGenerator(baseDir);
+        generator.generate(sample, outFile);
+
+        assertTrue(Files.exists(outFile), "Generated DOCX does not exist");
+        assertTrue(Files.size(outFile) > 5000, "Generated DOCX unexpectedly small");
+
+        Map<String, byte[]> entries = new HashMap<>();
+        try (ZipInputStream zis = new ZipInputStream(Files.newInputStream(outFile))) {
+            ZipEntry entry;
+            while ((entry = zis.getNextEntry()) != null) {
+                entries.put(entry.getName(), zis.readAllBytes());
+            }
+        }
+
+        for (String expected : new String[]{
+                "[Content_Types].xml",
+                "_rels/.rels",
+                "word/_rels/document.xml.rels",
+                "word/styles.xml",
+                "word/document.xml",
+                "word/media/ruet_logo.png"
+        }) {
+            assertTrue(entries.containsKey(expected), "Missing ZIP entry: " + expected);
+        }
+
+        DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+        dbf.setNamespaceAware(true);
+        for (Map.Entry<String, byte[]> e : entries.entrySet()) {
+            if (e.getKey().endsWith(".xml") || e.getKey().endsWith(".rels")) {
+                dbf.newDocumentBuilder().parse(new ByteArrayInputStream(e.getValue()));
+            }
+        }
+
+        String docXml = new String(entries.get("word/document.xml"), StandardCharsets.UTF_8);
+        for (String expectedText : new String[]{
+                "RAJSHAHI UNIVERSITY OF ENGINEERING &amp; TECHNOLOGY",
+                "LAB REPORT",
+                "CSE 2206",
+                "Microprocessors, Microcontrollers and Assembly Language Sessional",
+                "Md. Mahabubur Rahman Raihan",
+                "2403027",
+                "Section: A",
+                "Session: 2024-25",
+                "Sadia Zaman Mishu",
+                "Assistant Professor,",
+                "Date of Experiment: 02/12/2026",
+                "Date of Submission: 09/12/2026",
+                "w:sz w:val=\"32\"",
+                "w:sz w:val=\"34\"",
+                "w:sz w:val=\"28\""
+        }) {
+            assertTrue(docXml.contains(expectedText), "document.xml missing: " + expectedText);
+        }
+
+        Files.deleteIfExists(outFile);
+
+        // 4. Test PdfCoverPageGenerator
+        Path pdfFile = baseDir.resolve("build_test_cover.pdf");
+        Files.deleteIfExists(pdfFile);
+
+        PdfCoverPageGenerator pdfGenerator = new PdfCoverPageGenerator(baseDir);
+        pdfGenerator.generate(sample, pdfFile);
+
+        assertTrue(Files.exists(pdfFile), "Generated PDF does not exist");
+        byte[] pdfBytes = Files.readAllBytes(pdfFile);
+        assertTrue(pdfBytes.length > 5000, "Generated PDF unexpectedly small");
+
+        String pdfAscii = new String(pdfBytes, StandardCharsets.ISO_8859_1);
+        assertTrue(pdfAscii.startsWith("%PDF-1.4"), "Missing %PDF-1.4 header");
+        assertTrue(pdfAscii.contains("xref"), "Missing xref table");
+        assertTrue(pdfAscii.contains("%%EOF"), "Missing %%EOF trailer");
+        assertTrue(pdfAscii.contains("/Subtype /Image"), "Missing embedded RUET logo image XObject");
+
+        // Extract and decompress object 6 (content stream) to verify text content
+        int obj6Idx = pdfAscii.indexOf("6 0 obj\n");
+        assertTrue(obj6Idx > 0, "Missing object 6");
+        int streamStart = pdfAscii.indexOf("stream\n", obj6Idx) + "stream\n".length();
+        int streamEnd = pdfAscii.indexOf("\nendstream", streamStart);
+        byte[] compressedContent = new byte[streamEnd - streamStart];
+        System.arraycopy(pdfBytes, streamStart, compressedContent, 0, compressedContent.length);
+
+        String decompressedStream;
+        try (InflaterInputStream iis = new InflaterInputStream(new ByteArrayInputStream(compressedContent))) {
+            decompressedStream = new String(iis.readAllBytes(), StandardCharsets.ISO_8859_1);
+        }
+        for (String expectedPdfText : new String[]{
+                "RAJSHAHI UNIVERSITY OF ENGINEERING & TECHNOLOGY",
+                "LAB REPORT",
+                "CSE 2206",
+                "Md. Mahabubur Rahman Raihan",
+                "2403027",
+                "Section: A",
+                "Session: 2024-25",
+                "Sadia Zaman Mishu",
+                "Assistant Professor,",
+                "Date of Experiment: 02/12/2026",
+                "Date of Submission: 09/12/2026"
+        }) {
+            assertTrue(decompressedStream.contains(expectedPdfText), "PDF content stream missing: " + expectedPdfText);
+        }
+
+        Files.deleteIfExists(pdfFile);
+        System.out.println("ALL TESTS PASSED (DOCX + PDF)! Courses=" + courseRepo.findAll().size()
+                + ", Teachers=" + teacherRepo.findAll().size());
+    }
+
+    private static void assertTrue(boolean condition, String msg) {
+        if (!condition) {
+            throw new AssertionError(msg);
+        }
+    }
+
+    private static void assertEquals(String expected, String actual) {
+        if (!expected.equals(actual)) {
+            throw new AssertionError("Expected '" + expected + "' but got '" + actual + "'");
+        }
+    }
+}
